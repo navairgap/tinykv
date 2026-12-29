@@ -76,6 +76,8 @@ typedef struct tinykv_db tinykv_db;
  * NULL and a status is returned. options may be NULL for defaults. */
 tinykv_status tinykv_open(const char *path, const tinykv_options *options,
                           tinykv_db **out_db);
+/* Flushes pending writes and applies the configured close-time sync policy.
+ * Returns TINYKV_ERR_IO if a required flush, sync, or close operation fails. */
 tinykv_status tinykv_close(tinykv_db *db);
 
 tinykv_status tinykv_put(tinykv_db *db, const void *key, size_t key_length,

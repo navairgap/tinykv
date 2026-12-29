@@ -1216,27 +1216,30 @@ tinykv_status tinykv_count(const tinykv_db *db, uint64_t *out_count)
 
 tinykv_status tinykv_close(tinykv_db *db)
 {
+    tinykv_status close_status = TINYKV_OK;
     if (db == NULL) return TINYKV_OK;
     tkv_mutex_lock(&db->mutex);
     if (db->fd >= 0 && !db->options.read_only) {
-        /* A clean close never loses buffered records: hand them to the
-         * descriptor before syncing per policy. */
-        (void)flush_wbuf(db);
-        /* Best-effort maintenance: reclaim when the dead share of the
-         * file crosses the configured ratio. Failures keep the close
-         * successful; the log stays valid either way. */
-        if (db->options.auto_compact_dead_ratio > 0.0) {
-            tinykv_stats stats;
-            if (tinykv_get_stats(db, &stats) == TINYKV_OK &&
-                stats.file_size > 0) {
-                double dead_ratio =
-                    (double)stats.dead_bytes / (double)stats.file_size;
-                if (dead_ratio >= db->options.auto_compact_dead_ratio)
-                    (void)tinykv_compact(db);
+        /* Buffered records are part of the successful close contract. If
+         * they cannot be handed to the descriptor, report the I/O failure. */
+        close_status = flush_wbuf(db);
+        if (close_status == TINYKV_OK) {
+            /* Best-effort maintenance: compaction failure leaves the valid
+             * original log in place and does not change close status. */
+            if (db->options.auto_compact_dead_ratio > 0.0) {
+                tinykv_stats stats;
+                if (tinykv_get_stats(db, &stats) == TINYKV_OK &&
+                    stats.file_size > 0) {
+                    double dead_ratio =
+                        (double)stats.dead_bytes / (double)stats.file_size;
+                    if (dead_ratio >= db->options.auto_compact_dead_ratio)
+                        (void)tinykv_compact(db);
+                }
             }
+            if (db->options.sync == TINYKV_SYNC_ON_CLOSE &&
+                tkv_fsync_file(db->fd) != 0)
+                close_status = TINYKV_ERR_IO;
         }
-        if (db->options.sync == TINYKV_SYNC_ON_CLOSE)
-            (void)tkv_fsync_file(db->fd);
     }
     tkv_mutex_unlock(&db->mutex);
     if (db->lock_fd >= 0) {
@@ -1245,9 +1248,10 @@ tinykv_status tinykv_close(tinykv_db *db)
         db->lock_fd = -1;
     }
     if (db->fd >= 0) {
-        close(db->fd);
+        if (close(db->fd) != 0 && close_status == TINYKV_OK)
+            close_status = TINYKV_ERR_IO;
         db->fd = -1;
     }
     db_free(db);
-    return TINYKV_OK;
+    return close_status;
 }

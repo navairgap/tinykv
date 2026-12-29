@@ -4,10 +4,12 @@
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <unistd.h>
@@ -64,6 +66,47 @@ static void test_open_creates_private_file(void)
     /* Reopening an existing file works and reports no creation. */
     assert(tinykv_open(path, NULL, &db) == TINYKV_OK);
     tinykv_close(db);
+}
+
+static void test_close_reports_buffer_flush_failure(void)
+{
+    char path[128];
+    tinykv_db *db = NULL;
+    tinykv_options options = tinykv_options_default_for_test();
+    struct rlimit original_limit, blocked_limit;
+    struct sigaction ignore_action, original_action;
+    tinykv_status status;
+
+    db_path(path, sizeof(path), "close-flush-failure.db");
+    options.sync = TINYKV_SYNC_NONE;
+    assert(tinykv_open(path, &options, &db) == TINYKV_OK);
+    assert(tinykv_put(db, "key", 3, "value", 5) == TINYKV_OK);
+
+    /* Lower the process file-size limit only after open/put. The write buffer
+     * remains in memory until close; pwrite then fails with EFBIG. Ignore the
+     * corresponding signal and restore both process settings immediately. */
+    if (getrlimit(RLIMIT_FSIZE, &original_limit) != 0) {
+        assert(tinykv_close(db) == TINYKV_OK);
+        return;
+    }
+    memset(&ignore_action, 0, sizeof(ignore_action));
+    ignore_action.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_action.sa_mask);
+    if (sigaction(SIGXFSZ, &ignore_action, &original_action) != 0) {
+        assert(tinykv_close(db) == TINYKV_OK);
+        return;
+    }
+    blocked_limit = original_limit;
+    blocked_limit.rlim_cur = 0;
+    if (setrlimit(RLIMIT_FSIZE, &blocked_limit) != 0) {
+        (void)sigaction(SIGXFSZ, &original_action, NULL);
+        assert(tinykv_close(db) == TINYKV_OK);
+        return;
+    }
+    status = tinykv_close(db);
+    assert(setrlimit(RLIMIT_FSIZE, &original_limit) == 0);
+    assert(sigaction(SIGXFSZ, &original_action, NULL) == 0);
+    assert(status == TINYKV_ERR_IO);
 }
 
 static void test_open_rejects_bad_arguments(void)
@@ -1860,6 +1903,7 @@ int main(void)
 {
     assert(mkdtemp(temp_dir) != NULL);
     test_open_creates_private_file();
+    test_close_reports_buffer_flush_failure();
     test_open_rejects_bad_arguments();
     test_second_writer_is_locked_out();
     test_corrupt_log_fails_open();
